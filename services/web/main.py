@@ -27,6 +27,7 @@ from services.web.database import (
     autenticar_usuario,
     crear_sesion,
     obtener_usuario_por_sesion,
+    obtener_usuario_por_id,
     cerrar_sesion,
     registrar_pago,
     obtener_pagos_usuario,
@@ -101,11 +102,12 @@ def obtener_usuario_actual(request: Request) -> dict:
 def obtener_dataframe_limpio(user_id: Optional[int] = None) -> pd.DataFrame:
     """
     Carga el DataFrame de accesos para el usuario especificado.
+    Prioriza la base de datos propia subida por el usuario antes de cualquier muestra.
     Para nuevos gimnasios registrados (user_id > 1), si no han subido su base de datos propia,
     retorna un DataFrame completamente vacio (sin tablas ni graficos hasta cargar datos).
-    Para la cuenta de evaluacion academica (user_id == 1 o None), carga el dataset de muestra oficial.
+    Para check-in o cuenta principal (user_id == 1 o None), prioriza la base cargada recientemente.
     """
-    # Si se especifico un user_id mayor a 1 (nuevo registro de gimnasio)
+    # 1. Si se especifico un user_id mayor a 1 (nuevo registro de gimnasio)
     if user_id is not None and user_id > 1:
         user_csv = os.path.join(UPLOADS_DIR, f"custom_data_user_{user_id}.csv")
         if os.path.exists(user_csv):
@@ -119,7 +121,8 @@ def obtener_dataframe_limpio(user_id: Optional[int] = None) -> pd.DataFrame:
         # Nuevo usuario sin base de datos propia cargada: completamente vacio
         return pd.DataFrame()
 
-    # Cuenta de evaluacion academica / Dylan (user_id == 1 o None)
+    # 2. Cuenta de evaluacion academica / Dylan o peticion general de checkin (user_id == 1 o None)
+    # A) Archivo propio de usuario 1
     user_1_csv = os.path.join(UPLOADS_DIR, "custom_data_user_1.csv")
     if os.path.exists(user_1_csv):
         try:
@@ -130,7 +133,8 @@ def obtener_dataframe_limpio(user_id: Optional[int] = None) -> pd.DataFrame:
         except Exception:
             pass
 
-    if SESSION_STATE.get("custom_data_loaded") and os.path.exists(CUSTOM_DATA_PATH):
+    # B) Archivo subido globalmente (CUSTOM_DATA_PATH)
+    if os.path.exists(CUSTOM_DATA_PATH):
         try:
             df = pd.read_csv(CUSTOM_DATA_PATH)
             if 'fecha' in df.columns:
@@ -139,6 +143,22 @@ def obtener_dataframe_limpio(user_id: Optional[int] = None) -> pd.DataFrame:
         except Exception:
             pass
 
+    # C) Si hay cualquier base propia subida en uploads (ej. de usuarios registrados), usar la mas reciente
+    try:
+        archivos_custom = [
+            os.path.join(UPLOADS_DIR, f) for f in os.listdir(UPLOADS_DIR)
+            if f.startswith("custom_data_user_") and f.endswith(".csv")
+        ]
+        if archivos_custom:
+            archivos_custom.sort(key=os.path.getmtime, reverse=True)
+            df = pd.read_csv(archivos_custom[0])
+            if 'fecha' in df.columns:
+                df['fecha'] = pd.to_datetime(df['fecha'])
+            return df
+    except Exception:
+        pass
+
+    # D) Fallback a base de muestra oficial solo si no existe ninguna base cargada
     if os.path.exists(DATA_PATH):
         df = pd.read_csv(DATA_PATH)
         df['fecha'] = pd.to_datetime(df['fecha'])
@@ -1076,52 +1096,84 @@ REGISTROS_CHECKIN_EN_VIVO = [
 def buscar_socio_en_bd(query: str, df: pd.DataFrame):
     """
     Busca y valida si un socio existe en el registro del gimnasio.
-    Soporta busqueda por ID exacto (SOC-0104), digitos (104),
-    prefijo simplificado (soc 104) o nombre completo/parcial.
+    Soporta busqueda por ID exacto, digitos numericos, nombre completo/parcial, o telefono.
+    Prioriza las columnas reales 'nombre', 'id_socio' y 'telefono' de la base de datos cargada por el usuario.
     Retorna (id_socio, nombre, fila_datos) o None si no existe.
     """
     q_str = str(query).strip()
-    if not q_str or "id_socio" not in df.columns or len(df) == 0:
+    if not q_str or len(df) == 0:
         return None
-        
-    unicos = df.groupby("id_socio").last().reset_index()
+
+    id_col = "id_socio" if "id_socio" in df.columns else df.columns[0]
+    unicos = df.groupby(id_col).last().reset_index()
     q_norm = q_str.upper()
-    
-    # 1. Coincidencia exacta de id_socio (ej. SOC-0104)
-    match_exact = unicos[unicos["id_socio"].str.upper() == q_norm]
+    q_lower = q_str.lower()
+    tiene_nombre = "nombre" in unicos.columns
+    tiene_tel = "telefono" in unicos.columns
+
+    def resolver_nombre(fila, idx):
+        if tiene_nombre and pd.notnull(fila.get("nombre")) and str(fila.get("nombre")).strip():
+            return str(fila.get("nombre")).strip()
+        return NOMBRES_CATALOGO_SOCIOS[idx % len(NOMBRES_CATALOGO_SOCIOS)]
+
+    # 1. Coincidencia exacta de ID de socio
+    match_exact = unicos[unicos[id_col].astype(str).str.upper() == q_norm]
     if len(match_exact) > 0:
         idx = match_exact.index[0]
-        nombre = NOMBRES_CATALOGO_SOCIOS[idx % len(NOMBRES_CATALOGO_SOCIOS)]
-        return match_exact.iloc[0]["id_socio"], nombre, match_exact.iloc[0]
-        
-    # 2. Solo digitos numericos (ej. '104')
+        r = match_exact.iloc[0]
+        return str(r[id_col]), resolver_nombre(r, idx), r
+
+    # 2. Solo digitos numericos (ej. '104' -> busca '104' directo o 'SOC-0104')
     if q_norm.isdigit():
+        match_direct = unicos[unicos[id_col].astype(str).str.strip() == q_str]
+        if len(match_direct) > 0:
+            idx = match_direct.index[0]
+            r = match_direct.iloc[0]
+            return str(r[id_col]), resolver_nombre(r, idx), r
+
         alt_id = f"SOC-{int(q_norm):04d}"
-        match_num = unicos[unicos["id_socio"].str.upper() == alt_id]
+        match_num = unicos[unicos[id_col].astype(str).str.upper() == alt_id]
         if len(match_num) > 0:
             idx = match_num.index[0]
-            nombre = NOMBRES_CATALOGO_SOCIOS[idx % len(NOMBRES_CATALOGO_SOCIOS)]
-            return match_num.iloc[0]["id_socio"], nombre, match_num.iloc[0]
-            
-    # 3. Prefijos conocidos con espacio o guion (ej. 'SOC 104', 'SOC-104', 'GYM 12')
-    m = re.match(r"^(SOC|GYM|PZ|SPARTAN)[-\s]?(\d+)$", q_norm)
+            r = match_num.iloc[0]
+            return str(r[id_col]), resolver_nombre(r, idx), r
+
+    # 3. Prefijos conocidos con espacio o guion (ej. 'SOC 104', 'SOC-104')
+    m = re.match(r"^(SOC|GYM|PZ|SPARTAN|USR|MEM)[-\s]?(\d+)$", q_norm)
     if m:
         pref, num_str = m.groups()
         alt_id = f"{pref}-{int(num_str):04d}"
-        match_pref = unicos[unicos["id_socio"].str.upper() == alt_id]
+        match_pref = unicos[unicos[id_col].astype(str).str.upper() == alt_id]
         if len(match_pref) > 0:
             idx = match_pref.index[0]
-            nombre = NOMBRES_CATALOGO_SOCIOS[idx % len(NOMBRES_CATALOGO_SOCIOS)]
-            return match_pref.iloc[0]["id_socio"], nombre, match_pref.iloc[0]
-            
-    # 4. Busqueda por nombre (ej. 'Mariana', 'Carlos', 'Ruiz')
-    q_lower = q_str.lower()
-    if len(q_lower) >= 3:
+            r = match_pref.iloc[0]
+            return str(r[id_col]), resolver_nombre(r, idx), r
+
+    # 4. Busqueda por nombre en la columna real 'nombre' de la base de datos
+    if tiene_nombre and len(q_lower) >= 2:
+        coincidencias_nombre = unicos[unicos["nombre"].astype(str).str.lower().str.contains(q_lower, na=False, regex=False)]
+        if len(coincidencias_nombre) > 0:
+            r = coincidencias_nombre.iloc[0]
+            nom = str(r["nombre"]).strip()
+            return str(r[id_col]), nom, r
+
+    # 5. Busqueda por telefono si se ingreso numero telefonico
+    if tiene_tel and len(q_str) >= 7 and q_str.replace("+", "").replace("-", "").replace(" ", "").isdigit():
+        q_tel_clean = "".join(filter(str.isdigit, q_str))
+        unicos_tel_clean = unicos["telefono"].astype(str).str.replace(r"[^\d]", "", regex=True)
+        match_tel = unicos[unicos_tel_clean.str.contains(q_tel_clean, na=False, regex=False)]
+        if len(match_tel) > 0:
+            idx = match_tel.index[0]
+            r = match_tel.iloc[0]
+            return str(r[id_col]), resolver_nombre(r, idx), r
+
+    # 6. Fallback de busqueda por nombre en catalogo simulado si el CSV no tenia columna 'nombre'
+    if not tiene_nombre and len(q_lower) >= 3:
         for idx, r in unicos.iterrows():
             nombre = NOMBRES_CATALOGO_SOCIOS[idx % len(NOMBRES_CATALOGO_SOCIOS)]
             if q_lower in nombre.lower():
-                return r["id_socio"], nombre, r
-                
+                return str(r[id_col]), nombre, r
+
     return None
 
 
@@ -1129,7 +1181,7 @@ def buscar_socio_en_bd(query: str, df: pd.DataFrame):
 async def api_checkin_qr(datos: dict, request: Request):
     """
     Registra el acceso inmediato de un socio escaneando su QR o ingresando su ID/Nombre.
-    Valida rigurosamente la existencia del socio en la base de datos.
+    Valida rigurosamente la existencia del socio en la base de datos cargada por el gimnasio.
     Disponible desde el Plan Pro para operar sin torniquetes fisicos.
     """
     id_socio_buscado = str(datos.get("id_socio", "")).strip()
@@ -1142,8 +1194,20 @@ async def api_checkin_qr(datos: dict, request: Request):
     fecha_str = ahora.strftime("%Y-%m-%d %H:%M")
     hora_str = ahora.strftime("%H:%M hrs")
     
-    usuario = obtener_usuario_actual(request)
-    df = obtener_dataframe_limpio(user_id=usuario.get("id"))
+    # 1. Resolver el usuario de gimnasio correspondiente
+    user_id_param = datos.get("user_id")
+    target_user_id = None
+    if user_id_param:
+        try:
+            target_user_id = int(user_id_param)
+        except Exception:
+            target_user_id = None
+
+    if not target_user_id:
+        usuario = obtener_usuario_actual(request)
+        target_user_id = usuario.get("id")
+
+    df = obtener_dataframe_limpio(user_id=target_user_id)
     resultado = buscar_socio_en_bd(id_socio_buscado, df)
     
     if resultado is None:
@@ -1154,16 +1218,18 @@ async def api_checkin_qr(datos: dict, request: Request):
                 "acceso_autorizado": False,
                 "id_socio": id_socio_buscado,
                 "nombre": "Socio No Registrado",
-                "mensaje": f"Acceso Denegado: El socio o codigo '{id_socio_buscado}' no existe en el sistema. Favor de registrarse en recepcion.",
+                "mensaje": f"Acceso Denegado: El socio o codigo '{id_socio_buscado}' no existe en la base de datos del gimnasio. Favor de verificar o registrarse en recepcion.",
                 "hora": hora_str
             }
         )
         
     id_real, nombre_real, fila = resultado
-    plan = str(fila.get("plan_membresia", "General"))
-    cuota = float(fila.get("monto_mensualidad", 650.0))
+    plan = str(fila.get("plan_membresia", fila.get("plan", "General")))
+    cuota = float(fila.get("monto_mensualidad", fila.get("cuota", 650.0)))
     dias = int(fila.get("dias_sin_asistir", 0)) if pd.notnull(fila.get("dias_sin_asistir")) else 0
     estado = "Activo" if dias <= 8 else "En_Riesgo"
+    if "sucursal" in fila and pd.notnull(fila["sucursal"]) and str(fila["sucursal"]).strip():
+        sucursal = str(fila["sucursal"]).strip()
     
     nuevo_registro = {
         "id": f"chk-{len(REGISTROS_CHECKIN_EN_VIVO) + 1:03d}",
@@ -1208,11 +1274,19 @@ async def api_checkin_historial():
 
 
 @app.get("/api/qr-poster.png")
-async def api_qr_poster(request: Request, tipo: str = "web"):
+async def api_qr_poster(request: Request, tipo: str = "web", u: Optional[int] = None):
     """
     Genera un archivo PNG de codigo QR 100% valido conforme a norma ISO/IEC 18004.
     Escaneable por la camara de cualquier iPhone, Android, Google Lens o app de WhatsApp.
+    Codifica el enlace directo de check-in vinculado a la base de datos del gimnasio correspondiente.
     """
+    usuario = None
+    if u is not None:
+        usuario = obtener_usuario_por_id(u)
+    if not usuario:
+        usuario = obtener_usuario_actual(request)
+    user_id = usuario.get("id", 1)
+
     if tipo == "whatsapp":
         # Enlace universal garantizado de WhatsApp
         url_destino = "https://wa.me/523121900195?text=Hola%20Iron%20Gym,%20estoy%20en%20el%20mostrador%20y%20quiero%20registrar%20mi%20asistencia%20de%20hoy"
@@ -1221,9 +1295,9 @@ async def api_qr_poster(request: Request, tipo: str = "web"):
         proto = request.headers.get("x-forwarded-proto", request.url.scheme)
         host = request.headers.get("x-forwarded-host", request.url.netloc)
         if "127.0.0.1" in host or "localhost" in host:
-            url_destino = "http://192.168.101.21:8000/checkin-socio"
+            url_destino = f"http://192.168.101.21:8000/checkin-socio?u={user_id}"
         else:
-            url_destino = f"{proto}://{host}/checkin-socio"
+            url_destino = f"{proto}://{host}/checkin-socio?u={user_id}"
 
     qr = qrcode.QRCode(
         version=None,
@@ -1241,17 +1315,25 @@ async def api_qr_poster(request: Request, tipo: str = "web"):
 
 
 @app.get("/checkin-socio", response_class=HTMLResponse)
-async def pagina_checkin_socio_movil(request: Request):
+async def pagina_checkin_socio_movil(request: Request, u: Optional[int] = None):
     """
     Pantalla movil que se abre en el celular del socio cuando escanea el codigo QR del mostrador.
+    Carga automaticamente la configuracion y base de datos del gimnasio correspondiente.
     """
-    usuario = obtener_usuario_actual(request)
+    usuario = None
+    if u is not None:
+        usuario = obtener_usuario_por_id(u)
+    if not usuario:
+        usuario = obtener_usuario_actual(request)
+
+    user_id = usuario.get("id", 1)
     plan_activo = usuario.get("plan_activo", SESSION_STATE.get("plan_activo", "Pro"))
 
     return templates.TemplateResponse(
         request=request,
         name="checkin_socio.html",
         context={
+            "user_id": user_id,
             "gym_name": usuario.get("nombre_gym", SESSION_STATE.get("nombre_gym", "FitPulse Gym")),
             "plan_activo": plan_activo,
             "es_plan_basico": plan_activo.lower() == "basico"
@@ -1260,12 +1342,18 @@ async def pagina_checkin_socio_movil(request: Request):
 
 
 @app.get("/cartel-imprimir", response_class=HTMLResponse)
-async def pagina_cartel_imprimir(request: Request, tipo: str = "web"):
+async def pagina_cartel_imprimir(request: Request, tipo: str = "web", u: Optional[int] = None):
     """
     Vista dedicada de impresion en formato hoja Carta / A4.
-    Centrada, con QR gigante y sin barras de navegacion ni encabezados de navegador.
+    Centrada, con QR gigante vinculado al gimnasio y sin barras de navegacion ni encabezados.
     """
-    usuario = obtener_usuario_actual(request)
+    usuario = None
+    if u is not None:
+        usuario = obtener_usuario_por_id(u)
+    if not usuario:
+        usuario = obtener_usuario_actual(request)
+
+    user_id = usuario.get("id", 1)
     plan_activo = usuario.get("plan_activo", SESSION_STATE.get("plan_activo", "Pro"))
 
     return templates.TemplateResponse(
@@ -1274,6 +1362,7 @@ async def pagina_cartel_imprimir(request: Request, tipo: str = "web"):
         context={
             "gym_name": usuario.get("nombre_gym", SESSION_STATE.get("nombre_gym", "Titan Fitness Center")),
             "tipo_qr": tipo,
+            "usuario_id": user_id,
             "plan_activo": plan_activo,
             "es_plan_basico": plan_activo.lower() == "basico"
         }
@@ -1445,10 +1534,11 @@ async def api_upload_csv(request: Request, file: UploadFile = File(...)):
         user_csv_path = os.path.join(UPLOADS_DIR, f"custom_data_user_{user_id}.csv")
         df_limpio.to_csv(user_csv_path, index=False)
 
-        if user_id == 1:
-            df_limpio.to_csv(CUSTOM_DATA_PATH, index=False)
-            SESSION_STATE["custom_data_loaded"] = True
-            SESSION_STATE["custom_data_name"] = file.filename
+        # SIEMPRE guardar tambien en CUSTOM_DATA_PATH para sincronizar el QR y checkin en tiempo real
+        df_limpio.to_csv(CUSTOM_DATA_PATH, index=False)
+        SESSION_STATE["custom_data_loaded"] = True
+        SESSION_STATE["custom_data_name"] = file.filename
+        SESSION_STATE["ultimo_user_upload"] = user_id
         
         sucursales = ["Todas las sucursales (Consolidado)"] + sorted(df_limpio["sucursal"].dropna().unique().tolist())
         

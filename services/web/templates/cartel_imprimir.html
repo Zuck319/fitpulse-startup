@@ -103,7 +103,7 @@
         <!-- CODIGO QR GIGANTE Y CENTRADO -->
         <div class="my-4 flex flex-col items-center">
             <div class="p-5 bg-white rounded-3xl border-4 border-navy-900 shadow-md inline-block">
-                <img src="/api/qr-poster.png?tipo={{ tipo_qr }}" alt="Codigo QR de Entrada" class="w-72 h-72 sm:w-80 sm:h-80 object-contain mx-auto" style="image-rendering: pixelated;">
+                <img src="/api/qr-poster.png?tipo={{ tipo_qr }}{% if usuario_id %}&u={{ usuario_id }}{% endif %}" alt="Codigo QR de Entrada" class="w-72 h-72 sm:w-80 sm:h-80 object-contain mx-auto" style="image-rendering: pixelated;">
             </div>
 
             <h2 class="text-base sm:text-lg font-black text-navy-900 mt-4 leading-tight">

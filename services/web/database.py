@@ -209,6 +209,18 @@ def obtener_usuario_por_sesion(token: str) -> Optional[Dict[str, Any]]:
     return dict(row) if row else None
 
 
+def obtener_usuario_por_id(user_id: int) -> Optional[Dict[str, Any]]:
+    """Obtiene los datos del usuario a partir de su ID numerico."""
+    if not user_id:
+        return None
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM usuarios WHERE id = ?", (user_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
 def cerrar_sesion(token: str):
     """Elimina el token de sesion de la base de datos."""
     if not token:

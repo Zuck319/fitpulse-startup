@@ -1446,7 +1446,7 @@
                             <!-- Codigo QR 100% Real y Escaneable por Camaras con Linea Laser -->
                             <div class="relative bg-white p-4 rounded-2xl border-2 border-slate-900 shadow-sm inline-block mx-auto mb-3 overflow-hidden">
                                 <div class="laser-scan-line absolute left-0 right-0 h-0.5 bg-gradient-to-r from-transparent via-emerald-500 to-transparent shadow-[0_0_8px_#22c55e] pointer-events-none no-print"></div>
-                                <img id="imgQrEscaneable" src="/api/qr-poster.png?tipo=web" alt="Codigo QR de Check-in Escaneable" class="w-56 h-56 mx-auto object-contain" style="image-rendering: pixelated;">
+                                <img id="imgQrEscaneable" src="/api/qr-poster.png?tipo=web{% if session.usuario_id %}&u={{ session.usuario_id }}{% endif %}" alt="Codigo QR de Check-in Escaneable" class="w-56 h-56 mx-auto object-contain" style="image-rendering: pixelated;">
                             </div>
 
                             <p class="text-xs font-extrabold text-navy-900 leading-tight">Escanea con la camara de tu celular</p>
@@ -1488,7 +1488,7 @@
                                 <span>Imprimir Cartel (Carta)</span>
                             </button>
 
-                            <a href="/cartel-imprimir?tipo=web" id="btnAbrirCartelNuevaPestana" target="_blank" class="py-3 px-4 bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-700 font-extrabold text-xs rounded-xl transition flex items-center justify-center gap-1.5 border border-slate-300 shadow-xs" title="Abrir en pestaña completa lista para imprimir o laminar">
+                            <a href="/cartel-imprimir?tipo=web{% if session.usuario_id %}&u={{ session.usuario_id }}{% endif %}" id="btnAbrirCartelNuevaPestana" target="_blank" class="py-3 px-4 bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-700 font-extrabold text-xs rounded-xl transition flex items-center justify-center gap-1.5 border border-slate-300 shadow-xs" title="Abrir en pestaña completa lista para imprimir o laminar">
                                 <svg class="w-4 h-4 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"/></svg>
                                 <span>Pantalla Completa</span>
                             </a>
@@ -1848,19 +1848,20 @@
             const timestamp = Date.now();
 
             const linkCompleto = document.getElementById('btnAbrirCartelNuevaPestana');
+            const uId = {{ session.usuario_id or 1 }};
 
             if (tipo === 'whatsapp') {
-                img.src = '/api/qr-poster.png?tipo=whatsapp&t=' + timestamp;
-                btnWa.className = 'px-3 py-1.5 rounded-lg bg-navy-900 text-white transition';
+                img.src = '/api/qr-poster.png?tipo=whatsapp&u=' + uId + '&t=' + timestamp;
+                btnWa.className = 'px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold transition';
                 btnWeb.className = 'px-3 py-1.5 rounded-lg bg-slate-200 text-slate-700 hover:bg-slate-300 transition';
-                txtDestino.innerText = 'Abre: WhatsApp Oficial (+52 312 190 0195)';
-                if (linkCompleto) linkCompleto.href = '/cartel-imprimir?tipo=whatsapp';
+                txtDestino.innerHTML = 'Abre chat en: <span class="text-emerald-700 font-bold">wa.me/523121900195</span>';
+                if (linkCompleto) linkCompleto.href = '/cartel-imprimir?tipo=whatsapp&u=' + uId;
             } else {
-                img.src = '/api/qr-poster.png?tipo=web&t=' + timestamp;
+                img.src = '/api/qr-poster.png?tipo=web&u=' + uId + '&t=' + timestamp;
                 btnWeb.className = 'px-3 py-1.5 rounded-lg bg-navy-900 text-white transition';
                 btnWa.className = 'px-3 py-1.5 rounded-lg bg-slate-200 text-slate-700 hover:bg-slate-300 transition';
-                txtDestino.innerHTML = 'Abre: <span id="spanUrlQrWeb">' + window.location.origin + '/checkin-socio</span>';
-                if (linkCompleto) linkCompleto.href = '/cartel-imprimir?tipo=web';
+                txtDestino.innerHTML = 'Abre: <span id="spanUrlQrWeb">' + window.location.origin + '/checkin-socio?u=' + uId + '</span>';
+                if (linkCompleto) linkCompleto.href = '/cartel-imprimir?tipo=web&u=' + uId;
             }
         }
 
@@ -1952,7 +1953,8 @@
                     body: JSON.stringify({ 
                         id_socio: idSocio, 
                         sucursal: sucursalActiva,
-                        origen: 'Mostrador Recepcion'
+                        origen: 'Mostrador Recepcion',
+                        user_id: {{ session.usuario_id or 1 }}
                     })
                 });
                 const data = await res.json();
@@ -3097,7 +3099,7 @@
         window.addEventListener('DOMContentLoaded', () => {
             const spanQr = document.getElementById('spanUrlQrWeb');
             if (spanQr) {
-                spanQr.innerText = window.location.origin + '/checkin-socio';
+                spanQr.innerText = window.location.origin + '/checkin-socio?u={{ session.usuario_id or 1 }}';
             }
             const sucursalInicial = document.getElementById('selectorSucursal').value;
             cargarDatosDashboard(sucursalInicial);
