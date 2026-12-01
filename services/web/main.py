@@ -31,7 +31,17 @@ from services.web.database import (
     cerrar_sesion,
     registrar_pago,
     obtener_pagos_usuario,
-    obtener_pago_por_id
+    obtener_pago_por_id,
+    obtener_info_db,
+    guardar_dataset_usuario,
+    obtener_dataset_usuario,
+    obtener_ultimo_dataset_global,
+    tiene_dataset_usuario,
+    eliminar_dataset_usuario,
+    registrar_checkin_db,
+    obtener_checkins_db,
+    guardar_gestion_crm_db,
+    obtener_gestion_crm_db
 )
 
 from services.web.mercadopago_service import (
@@ -102,11 +112,23 @@ def obtener_usuario_actual(request: Request) -> dict:
 def obtener_dataframe_limpio(user_id: Optional[int] = None) -> pd.DataFrame:
     """
     Carga el DataFrame de accesos para el usuario especificado.
-    Prioriza la base de datos propia subida por el usuario antes de cualquier muestra.
+    Prioriza la base de datos propia subida por el usuario (disco o PostgreSQL en la nube)
+    antes de cualquier muestra, sobreviviendo reinicios de contenedores en Render.
     Para nuevos gimnasios registrados (user_id > 1), si no han subido su base de datos propia,
     retorna un DataFrame completamente vacio (sin tablas ni graficos hasta cargar datos).
-    Para check-in o cuenta principal (user_id == 1 o None), prioriza la base cargada recientemente.
     """
+    def _leer_bytes_csv(csv_bytes: bytes, cache_path: Optional[str] = None) -> pd.DataFrame:
+        if cache_path:
+            try:
+                with open(cache_path, "wb") as f_cache:
+                    f_cache.write(csv_bytes)
+            except Exception:
+                pass
+        df_mem = pd.read_csv(io.BytesIO(csv_bytes))
+        if 'fecha' in df_mem.columns:
+            df_mem['fecha'] = pd.to_datetime(df_mem['fecha'])
+        return df_mem
+
     # 1. Si se especifico un user_id mayor a 1 (nuevo registro de gimnasio)
     if user_id is not None and user_id > 1:
         user_csv = os.path.join(UPLOADS_DIR, f"custom_data_user_{user_id}.csv")
@@ -117,12 +139,19 @@ def obtener_dataframe_limpio(user_id: Optional[int] = None) -> pd.DataFrame:
                     df['fecha'] = pd.to_datetime(df['fecha'])
                 return df
             except Exception:
+                pass
+        # Si el disco efimero se reinicio en Render, restaurar desde PostgreSQL / SQLite
+        csv_bytes, _ = obtener_dataset_usuario(user_id)
+        if csv_bytes:
+            try:
+                return _leer_bytes_csv(csv_bytes, cache_path=user_csv)
+            except Exception:
                 return pd.DataFrame()
         # Nuevo usuario sin base de datos propia cargada: completamente vacio
         return pd.DataFrame()
 
-    # 2. Cuenta de evaluacion academica / Dylan o peticion general de checkin (user_id == 1 o None)
-    # A) Archivo propio de usuario 1
+    # 2. Cuenta principal o peticion general (user_id == 1 o None)
+    # A) Archivo propio de usuario 1 en disco
     user_1_csv = os.path.join(UPLOADS_DIR, "custom_data_user_1.csv")
     if os.path.exists(user_1_csv):
         try:
@@ -133,7 +162,15 @@ def obtener_dataframe_limpio(user_id: Optional[int] = None) -> pd.DataFrame:
         except Exception:
             pass
 
-    # B) Archivo subido globalmente (CUSTOM_DATA_PATH)
+    # B) Restaurar dataset persistido en BD para usuario 1
+    csv_bytes_1, _ = obtener_dataset_usuario(1)
+    if csv_bytes_1:
+        try:
+            return _leer_bytes_csv(csv_bytes_1, cache_path=user_1_csv)
+        except Exception:
+            pass
+
+    # C) Archivo subido globalmente (CUSTOM_DATA_PATH)
     if os.path.exists(CUSTOM_DATA_PATH):
         try:
             df = pd.read_csv(CUSTOM_DATA_PATH)
@@ -143,7 +180,15 @@ def obtener_dataframe_limpio(user_id: Optional[int] = None) -> pd.DataFrame:
         except Exception:
             pass
 
-    # C) Si hay cualquier base propia subida en uploads (ej. de usuarios registrados), usar la mas reciente
+    # D) Ultimo dataset subido en BD globalmente (para QR cuando el contenedor se reinicio)
+    csv_bytes_global, _, _ = obtener_ultimo_dataset_global()
+    if csv_bytes_global:
+        try:
+            return _leer_bytes_csv(csv_bytes_global, cache_path=CUSTOM_DATA_PATH)
+        except Exception:
+            pass
+
+    # E) Si hay cualquier base propia subida en disco, usar la mas reciente
     try:
         archivos_custom = [
             os.path.join(UPLOADS_DIR, f) for f in os.listdir(UPLOADS_DIR)
@@ -158,13 +203,24 @@ def obtener_dataframe_limpio(user_id: Optional[int] = None) -> pd.DataFrame:
     except Exception:
         pass
 
-    # D) Fallback a base de muestra oficial solo si no existe ninguna base cargada
+    # F) Fallback a base de muestra oficial solo si no existe ninguna base cargada
     if os.path.exists(DATA_PATH):
         df = pd.read_csv(DATA_PATH)
         df['fecha'] = pd.to_datetime(df['fecha'])
         return df
     else:
         return pd.DataFrame()
+
+
+@app.get("/api/health", tags=["Salud y Nube"])
+async def api_health():
+    """Endpoint de diagnostico para verificar el estado de la API y la base de datos en la nube."""
+    return {
+        "status": "ok",
+        "servicio": "FitPulse Analytics",
+        "database": obtener_info_db(),
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    }
 
 # --------------------------------------------------------------------------
 # RUTAS DE PÁGINAS WEB (HTML)
@@ -564,7 +620,8 @@ async def dashboard_page(request: Request):
     tiene_datos = len(df) > 0
 
     user_csv_exists = os.path.join(UPLOADS_DIR, f"custom_data_user_{user_id}.csv")
-    custom_loaded = os.path.exists(user_csv_exists) or (user_id == 1 and SESSION_STATE.get("custom_data_loaded", False))
+    en_db, nombre_db = tiene_dataset_usuario(user_id)
+    custom_loaded = en_db or os.path.exists(user_csv_exists) or (user_id == 1 and SESSION_STATE.get("custom_data_loaded", False))
 
     session_data = {
         "usuario_autenticado": True,
@@ -578,7 +635,7 @@ async def dashboard_page(request: Request):
         "sucursal_activa": SESSION_STATE.get("sucursal_activa", "Todas las sucursales (Consolidado)"),
         "tiene_datos": tiene_datos,
         "custom_data_loaded": custom_loaded,
-        "custom_data_name": SESSION_STATE.get("custom_data_name") if user_id == 1 else "Base de Datos Propia"
+        "custom_data_name": nombre_db or (SESSION_STATE.get("custom_data_name") if user_id == 1 else "Base de Datos Propia")
     }
     
     sucursales = ["Todas las sucursales (Consolidado)"]
@@ -848,6 +905,7 @@ async def api_churn_radar(request: Request, sucursal: Optional[str] = "Todas las
         resumen_cols["dias_sin_asistir"] = lambda x: 3
         resumen = df_temp.groupby("id_socio").agg(resumen_cols).reset_index()
     
+    crm_db = obtener_gestion_crm_db(usuario.get("id", 1))
     nombres_muestra = [
         "Alejandro Ruiz", "Mariana Gomez", "Carlos Mendoza", "Fernanda Ortiz", "Jorge Morales",
         "Sofia Hernandez", "Daniel Torres", "Valeria Ramos", "Ricardo Vazquez", "Camila Castro",
@@ -914,8 +972,8 @@ async def api_churn_radar(request: Request, sucursal: Optional[str] = "Todas las
         )
         wa_url = f"https://wa.me/{tel_num}?text={urllib.parse.quote(mensaje_wa)}"
         
-        # Estado del CRM de retencion
-        crm_info = GESTION_SOCIOS_CRM.get(id_socio, {})
+        # Estado del CRM de retencion (BD persistente)
+        crm_info = crm_db.get(id_socio) or GESTION_SOCIOS_CRM.get(id_socio, {})
         estado_gestion = crm_info.get("estado", "Pendiente")
         fecha_gestion = crm_info.get("fecha", "-")
         canal_gestion = crm_info.get("canal", "-")
@@ -1007,11 +1065,13 @@ async def api_churn_radar(request: Request, sucursal: Optional[str] = "Todas las
 
 
 @app.post("/api/socios/{id_socio}/gestion")
-async def api_actualizar_gestion_socio(id_socio: str, datos: dict):
+async def api_actualizar_gestion_socio(id_socio: str, datos: dict, request: Request):
     """
     Actualiza el estado de contacto/gestion de retencion de un socio en el CRM.
     Permite registrar 'Contactado', 'Reactivado', 'No_Contesta', 'Deserto'.
     """
+    usuario = obtener_usuario_actual(request)
+    user_id = usuario.get("id", 1)
     estado = datos.get("estado", "Contactado")
     canal = datos.get("canal", "WhatsApp")
     notas = datos.get("notas", "Mensaje enviado via FitPulse")
@@ -1023,6 +1083,10 @@ async def api_actualizar_gestion_socio(id_socio: str, datos: dict):
         "notas": notas,
         "fecha": ahora_str
     }
+    try:
+        guardar_gestion_crm_db(user_id, id_socio, estado, canal, notas, ahora_str)
+    except Exception:
+        pass
     
     return {
         "status": "ok",
@@ -1034,8 +1098,10 @@ async def api_actualizar_gestion_socio(id_socio: str, datos: dict):
 
 
 @app.post("/api/socios/gestion-lote")
-async def api_gestion_lote(datos: dict):
+async def api_gestion_lote(datos: dict, request: Request):
     """Marca en lote una lista de socios como contactados en el CRM."""
+    usuario = obtener_usuario_actual(request)
+    user_id = usuario.get("id", 1)
     ids = datos.get("ids", [])
     estado = datos.get("estado", "Contactado")
     canal = datos.get("canal", "WhatsApp")
@@ -1048,6 +1114,10 @@ async def api_gestion_lote(datos: dict):
             "notas": "Gestion masiva de reactivacion",
             "fecha": ahora_str
         }
+        try:
+            guardar_gestion_crm_db(user_id, str(id_s), estado, canal, "Gestion masiva de reactivacion", ahora_str)
+        except Exception:
+            pass
         
     return {
         "status": "ok",
@@ -1231,19 +1301,34 @@ async def api_checkin_qr(datos: dict, request: Request):
     if "sucursal" in fila and pd.notnull(fila["sucursal"]) and str(fila["sucursal"]).strip():
         sucursal = str(fila["sucursal"]).strip()
     
-    nuevo_registro = {
-        "id": f"chk-{len(REGISTROS_CHECKIN_EN_VIVO) + 1:03d}",
-        "id_socio": id_real,
-        "nombre": nombre_real,
-        "plan": plan,
-        "cuota": cuota,
-        "sucursal": sucursal,
-        "fecha": fecha_str,
-        "hora": hora_str,
-        "origen": origen,
-        "estado": estado,
-        "dias_sin_asistir": dias
-    }
+    try:
+        nuevo_registro = registrar_checkin_db(
+            usuario_id=target_user_id or 1,
+            id_socio=id_real,
+            nombre=nombre_real,
+            plan=plan,
+            cuota=cuota,
+            sucursal=sucursal,
+            fecha=fecha_str,
+            hora=hora_str,
+            origen=origen,
+            estado=estado,
+            dias_sin_asistir=dias
+        )
+    except Exception:
+        nuevo_registro = {
+            "id": f"chk-{len(REGISTROS_CHECKIN_EN_VIVO) + 1:03d}",
+            "id_socio": id_real,
+            "nombre": nombre_real,
+            "plan": plan,
+            "cuota": cuota,
+            "sucursal": sucursal,
+            "fecha": fecha_str,
+            "hora": hora_str,
+            "origen": origen,
+            "estado": estado,
+            "dias_sin_asistir": dias
+        }
     REGISTROS_CHECKIN_EN_VIVO.insert(0, nuevo_registro)
     if len(REGISTROS_CHECKIN_EN_VIVO) > 100:
         REGISTROS_CHECKIN_EN_VIVO.pop()
@@ -1265,8 +1350,21 @@ async def api_checkin_qr(datos: dict, request: Request):
 
 
 @app.get("/api/checkin-historial")
-async def api_checkin_historial():
-    """Retorna la lista de accesos registrados en la sesion actual en vivo."""
+async def api_checkin_historial(request: Request):
+    """Retorna la lista persistente de accesos registrados en vivo desde la base de datos."""
+    usuario = obtener_usuario_actual(request)
+    user_id = usuario.get("id", 1)
+    try:
+        historial_db = obtener_checkins_db(usuario_id=user_id, limite=100)
+        if historial_db:
+            return {
+                "total_hoy": len(historial_db),
+                "historial": historial_db
+            }
+    except Exception:
+        pass
+    if user_id and user_id > 1:
+        return {"total_hoy": 0, "historial": []}
     return {
         "total_hoy": len(REGISTROS_CHECKIN_EN_VIVO),
         "historial": REGISTROS_CHECKIN_EN_VIVO
@@ -1528,14 +1626,23 @@ async def api_upload_csv(request: Request, file: UploadFile = File(...)):
         from services.worker.limpieza import limpiar_datos_accesos
         df_limpio, reporte = limpiar_datos_accesos(df_subido)
         
-        # Guardar en archivo personalizado del usuario autenticado
+        # Guardar en archivo personalizado del usuario autenticado (cache en disco)
         usuario = obtener_usuario_actual(request)
         user_id = usuario.get("id", 1)
         user_csv_path = os.path.join(UPLOADS_DIR, f"custom_data_user_{user_id}.csv")
-        df_limpio.to_csv(user_csv_path, index=False)
+        csv_bytes_limpio = df_limpio.to_csv(index=False).encode("utf-8")
+        with open(user_csv_path, "wb") as f_out:
+            f_out.write(csv_bytes_limpio)
+
+        # Persistir comprimido en PostgreSQL / SQLite para sobrevivir reinicios en Render
+        try:
+            guardar_dataset_usuario(user_id, file.filename, csv_bytes_limpio, len(df_limpio))
+        except Exception:
+            pass
 
         # SIEMPRE guardar tambien en CUSTOM_DATA_PATH para sincronizar el QR y checkin en tiempo real
-        df_limpio.to_csv(CUSTOM_DATA_PATH, index=False)
+        with open(CUSTOM_DATA_PATH, "wb") as f_global:
+            f_global.write(csv_bytes_limpio)
         SESSION_STATE["custom_data_loaded"] = True
         SESSION_STATE["custom_data_name"] = file.filename
         SESSION_STATE["ultimo_user_upload"] = user_id
@@ -1548,7 +1655,8 @@ async def api_upload_csv(request: Request, file: UploadFile = File(...)):
             "registros": len(df_limpio),
             "nombre_archivo": file.filename,
             "reporte": reporte,
-            "sucursales": sucursales
+            "sucursales": sucursales,
+            "persistente_nube": obtener_info_db().get("persistente_nube", False)
         }
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Error al procesar el archivo CSV: {str(e)}")
@@ -1565,6 +1673,10 @@ async def api_reset_data(request: Request):
             os.remove(user_csv)
         except Exception:
             pass
+    try:
+        eliminar_dataset_usuario(user_id)
+    except Exception:
+        pass
     if user_id == 1:
         SESSION_STATE["custom_data_loaded"] = False
         SESSION_STATE["custom_data_name"] = None
